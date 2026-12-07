@@ -193,6 +193,15 @@ func (r *OpenAIImagesRequest) IsEdits() bool {
 	return r != nil && r.Endpoint == openAIImagesEditsEndpoint
 }
 
+func (r *OpenAIImagesRequest) HasImageInputs() bool {
+	return r != nil && (len(r.InputImageURLs) > 0 ||
+		len(r.Uploads) > 0 ||
+		strings.TrimSpace(r.MaskImageURL) != "" ||
+		r.MaskUpload != nil ||
+		strings.TrimSpace(r.MarkupImageURL) != "" ||
+		r.MarkupUpload != nil)
+}
+
 func (r *OpenAIImagesRequest) StickySessionSeed() string {
 	if r == nil {
 		return ""
@@ -302,7 +311,6 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 	req.Moderation = strings.TrimSpace(gjson.GetBytes(body, "moderation").String())
 	req.InputFidelity = strings.TrimSpace(gjson.GetBytes(body, "input_fidelity").String())
 	req.Style = strings.TrimSpace(gjson.GetBytes(body, "style").String())
-	req.HasMask = gjson.GetBytes(body, "mask").Exists()
 	if outputCompression := gjson.GetBytes(body, "output_compression"); outputCompression.Exists() {
 		if outputCompression.Type != gjson.Number {
 			return fmt.Errorf("invalid output_compression field type")
@@ -331,72 +339,103 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 			}
 		}
 	}
-	if req.IsEdits() {
-		images := gjson.GetBytes(body, "images")
-		if images.Exists() {
-			if !images.IsArray() {
-				return fmt.Errorf("invalid images field type")
+	hasExplicitImagesField := false
+	if images := gjson.GetBytes(body, "images"); images.Exists() && images.Type != gjson.Null {
+		hasExplicitImagesField = true
+		if !images.IsArray() {
+			return fmt.Errorf("invalid images field type")
+		}
+		for _, item := range images.Array() {
+			if err := appendOpenAIImagesJSONImageItem(req, item, "images[]"); err != nil {
+				return err
 			}
-			for _, item := range images.Array() {
-				if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
-					req.InputImageURLs = append(req.InputImageURLs, imageURL)
-					continue
-				}
-				if item.Get("file_id").Exists() {
-					return fmt.Errorf("images[].file_id is not supported (use images[].image_url instead)")
-				}
-				if err := appendOpenAIImagesJSONImageItem(req, item); err != nil {
+		}
+	}
+	if singleImage := gjson.GetBytes(body, "image"); singleImage.Exists() && singleImage.Type != gjson.Null {
+		hasExplicitImagesField = true
+		switch {
+		case singleImage.IsArray():
+			for _, item := range singleImage.Array() {
+				if err := appendOpenAIImagesJSONImageItem(req, item, "image[]"); err != nil {
 					return err
 				}
 			}
-		}
-		// 兼容常见中转客户端的 image 字段（2026-08-02 线上 python 脚本循环撞 400 的形态）：
-		// 字符串 / 字符串数组 / {url|image_url} 对象，值支持 https URL、data URL 或裸 base64。
-		if image := gjson.GetBytes(body, "image"); image.Exists() {
-			items := []gjson.Result{image}
-			if image.IsArray() {
-				items = image.Array()
-			}
-			for _, item := range items {
-				if err := appendOpenAIImagesJSONImageItem(req, item); err != nil {
-					return err
-				}
+		default:
+			if err := appendOpenAIImagesJSONImageItem(req, singleImage, "image"); err != nil {
+				return err
 			}
 		}
-		if maskImageURL := strings.TrimSpace(gjson.GetBytes(body, "mask.image_url").String()); maskImageURL != "" {
+	}
+	if mask := gjson.GetBytes(body, "mask"); mask.Exists() && mask.Type != gjson.Null {
+		maskImageURL, err := extractOpenAIImagesJSONInputURL(mask, "mask")
+		if err != nil {
+			return err
+		}
+		if maskImageURL != "" {
 			req.MaskImageURL = maskImageURL
 			req.HasMask = true
 		}
-		if gjson.GetBytes(body, "mask.file_id").Exists() {
-			return fmt.Errorf("mask.file_id is not supported (use mask.image_url instead)")
+	}
+	if markup := gjson.GetBytes(body, "markup"); markup.Exists() && markup.Type != gjson.Null {
+		if !markup.IsObject() {
+			return fmt.Errorf("invalid markup field type")
 		}
-		if markup := gjson.GetBytes(body, "markup"); markup.Exists() && markup.Type != gjson.Null {
-			if !markup.IsObject() {
-				return fmt.Errorf("invalid markup field type")
-			}
-			if markup.Get("file_id").Exists() {
-				return fmt.Errorf("markup.file_id is not supported (use markup.image_url instead)")
-			}
-			req.MarkupImageURL = strings.TrimSpace(markup.Get("image_url").String())
-			if req.MarkupImageURL == "" {
-				return fmt.Errorf("markup.image_url is required")
-			}
+		if markup.Get("file_id").Exists() {
+			return fmt.Errorf("markup.file_id is not supported (use markup.image_url instead)")
 		}
-		if len(req.InputImageURLs) == 0 && len(req.Uploads) == 0 {
-			return fmt.Errorf("images[].image_url is required (or send the image as base64 via the image field)")
+		req.MarkupImageURL = strings.TrimSpace(markup.Get("image_url").String())
+		if req.MarkupImageURL == "" {
+			req.MarkupImageURL = strings.TrimSpace(markup.Get("url").String())
+		}
+		if req.MarkupImageURL == "" {
+			return fmt.Errorf("markup.image_url is required")
 		}
 	}
+	if (req.IsEdits() || hasExplicitImagesField || req.MaskImageURL != "" || req.MarkupImageURL != "") && len(req.InputImageURLs) == 0 && len(req.Uploads) == 0 {
+		return fmt.Errorf("images[].image_url is required")
+	}
 	req.HasNativeOptions = hasOpenAINativeImageOptions(func(path string) bool {
-		return gjson.GetBytes(body, path).Exists()
+		v := gjson.GetBytes(body, path)
+		return v.Exists() && v.Type != gjson.Null
 	})
 	return nil
 }
 
-// appendOpenAIImagesJSONImageItem 收取 JSON 编辑请求里的一个图片输入项。
-// 支持 {"url": "..."} 对象与纯字符串（https/data URL 进 InputImageURLs，
-// 裸 base64 解码进 Uploads，与 multipart 上传件共用下游链路）。
-// 未识别的形态静默跳过，交由调用方末尾的必填校验兜底。
-func appendOpenAIImagesJSONImageItem(req *OpenAIImagesRequest, item gjson.Result) error {
+// appendOpenAIImagesJSONImageItem 收取 JSON 生图/编辑请求里的一个图片输入项。
+// URL、data URL 和 {image_url|url} 对象进入 InputImageURLs；裸 base64 解码进 Uploads。
+// file_id、空值和无法识别的形态直接报错，与 GPT Image 2.6 统一输入校验一致。
+func appendOpenAIImagesJSONImageItem(req *OpenAIImagesRequest, item gjson.Result, field string) error {
+	if !item.Exists() || item.Type == gjson.Null {
+		return nil
+	}
+	if item.Type == gjson.String {
+		trimmed := strings.TrimSpace(item.String())
+		if trimmed == "" {
+			return fmt.Errorf("%s.image_url is required", field)
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
+			req.InputImageURLs = append(req.InputImageURLs, trimmed)
+			return nil
+		}
+		data, err := decodeOpenAIImagesJSONBase64(trimmed, openAIImageMaxUploadPartSize)
+		if err != nil {
+			return err
+		}
+		req.Uploads = append(req.Uploads, OpenAIImagesUpload{
+			FieldName:   "image",
+			FileName:    "image",
+			ContentType: http.DetectContentType(data),
+			Data:        data,
+		})
+		return nil
+	}
+	if !item.IsObject() {
+		return fmt.Errorf("invalid %s field type", field)
+	}
+	if item.Get("file_id").Exists() {
+		return fmt.Errorf("%s.file_id is not supported (use %s.image_url instead)", field, field)
+	}
 	if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
 		req.InputImageURLs = append(req.InputImageURLs, imageURL)
 		return nil
@@ -405,29 +444,7 @@ func appendOpenAIImagesJSONImageItem(req *OpenAIImagesRequest, item gjson.Result
 		req.InputImageURLs = append(req.InputImageURLs, imageURL)
 		return nil
 	}
-	if item.Type != gjson.String {
-		return nil
-	}
-	value := strings.TrimSpace(item.String())
-	if value == "" {
-		return nil
-	}
-	lower := strings.ToLower(value)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
-		req.InputImageURLs = append(req.InputImageURLs, value)
-		return nil
-	}
-	data, err := decodeOpenAIImagesJSONBase64(value, openAIImageMaxUploadPartSize)
-	if err != nil {
-		return err
-	}
-	req.Uploads = append(req.Uploads, OpenAIImagesUpload{
-		FieldName:   "image",
-		FileName:    "image",
-		ContentType: http.DetectContentType(data),
-		Data:        data,
-	})
-	return nil
+	return fmt.Errorf("%s.image_url is required", field)
 }
 
 // decodeOpenAIImagesJSONBase64 解码 JSON image 字段里的裸 base64 图片。
@@ -460,6 +477,32 @@ func decodeOpenAIImagesJSONBase64(value string, maxBytes int) ([]byte, error) {
 		return nil, fmt.Errorf("image field base64 payload is not a recognized image format")
 	}
 	return data, nil
+}
+
+func extractOpenAIImagesJSONInputURL(value gjson.Result, field string) (string, error) {
+	if !value.Exists() || value.Type == gjson.Null {
+		return "", nil
+	}
+	if value.Type == gjson.String {
+		trimmed := strings.TrimSpace(value.String())
+		if trimmed == "" {
+			return "", fmt.Errorf("%s.image_url is required", field)
+		}
+		return trimmed, nil
+	}
+	if !value.IsObject() {
+		return "", fmt.Errorf("invalid %s field type", field)
+	}
+	if value.Get("file_id").Exists() {
+		return "", fmt.Errorf("%s.file_id is not supported (use %s.image_url instead)", field, field)
+	}
+	if imageURL := strings.TrimSpace(value.Get("image_url").String()); imageURL != "" {
+		return imageURL, nil
+	}
+	if imageURL := strings.TrimSpace(value.Get("url").String()); imageURL != "" {
+		return imageURL, nil
+	}
+	return "", fmt.Errorf("%s.image_url is required", field)
 }
 
 func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *OpenAIImagesRequest) error {
@@ -615,7 +658,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 		}
 	}
 
-	if len(req.Uploads) == 0 && req.IsEdits() {
+	if len(req.Uploads) == 0 && (req.IsEdits() || req.MaskUpload != nil || req.MarkupUpload != nil) {
 		return fmt.Errorf("image file is required")
 	}
 	return nil
@@ -720,7 +763,7 @@ func classifyOpenAIImagesCapability(req *OpenAIImagesRequest) OpenAIImagesCapabi
 	if req.Stream || req.N != 1 || req.HasMask || req.HasNativeOptions {
 		return OpenAIImagesCapabilityNative
 	}
-	if req.IsEdits() && !req.Multipart {
+	if (req.IsEdits() && !req.Multipart) || (!req.IsEdits() && req.HasImageInputs()) {
 		return OpenAIImagesCapabilityNative
 	}
 	if req.ResponseFormat != "" && req.ResponseFormat != "b64_json" {
