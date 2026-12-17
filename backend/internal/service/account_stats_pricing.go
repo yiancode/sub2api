@@ -415,7 +415,7 @@ func applyAccountStatsCostWithTurns(
 			if turn.HasBillingServiceTier {
 				turnTier = turn.BillingServiceTier
 			}
-			if c := tryModelFilePricing(bs, model, turn.billingUsageTokens(), turnTier, pricingAt, longContextPricingEnabled, reasoningEffort); c != nil {
+			if c := tryModelFilePricing(ctx, bs, model, turn.billingUsageTokens(), turnTier, pricingAt, longContextPricingEnabled, reasoningEffort); c != nil {
 				if upstreamPriceFactor > 0 {
 					*c *= upstreamPriceFactor
 				}
